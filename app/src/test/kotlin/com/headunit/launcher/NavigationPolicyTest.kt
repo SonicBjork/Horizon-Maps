@@ -113,4 +113,16 @@ class NavigationPolicyTest {
         assertTrue(wide in -0.90..-0.15)
         assertTrue(compact < wide)
     }
+
+    @Test fun derivedSpeedFromTwoFixes() {
+        assertEquals(20.0, NavigationPolicy.derivedSpeedMps(20.0, 1.0)!!, 0.0001)
+        assertEquals(10.0, NavigationPolicy.derivedSpeedMps(20.0, 2.0)!!, 0.0001)
+        // GPS wander while parked counts as still
+        assertEquals(0.0, NavigationPolicy.derivedSpeedMps(2.0, 1.0)!!, 0.0001)
+        // too close together, too far apart, or an impossible jump: unknown
+        assertEquals(null, NavigationPolicy.derivedSpeedMps(5.0, 0.1))
+        assertEquals(null, NavigationPolicy.derivedSpeedMps(50.0, 10.0))
+        assertEquals(null, NavigationPolicy.derivedSpeedMps(500.0, 1.0))
+        assertEquals(null, NavigationPolicy.derivedSpeedMps(Double.NaN, 1.0))
+    }
 }

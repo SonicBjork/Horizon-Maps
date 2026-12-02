@@ -1396,8 +1396,21 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         if (!isCar) return
         carLocationAt = System.currentTimeMillis()
         val copy = Location(location).apply { provider = LocationManager.GPS_PROVIDER }
+        // The car's GPS often sends no speed. On a route the arrow is moved along the route at the fix's speed and only eased
+        // towards each new fix at a capped rate, so with no speed it crawled along well behind the car until it was 60 m back and
+        // jumped (with no route it follows the fixes directly, so it looked right there). Missing speed is worked out from the
+        // previous car fix instead
+        val tNow = android.os.SystemClock.elapsedRealtime()
+        val prev = lastCarFix
+        if (!copy.hasSpeed() && prev != null) {
+            val d = Geo.dist(LL(prev.latitude, prev.longitude), LL(copy.latitude, copy.longitude))
+            NavigationPolicy.derivedSpeedMps(d, (tNow - lastCarFixAt) / 1000.0)?.let { copy.speed = it.toFloat() }
+        }
+        lastCarFix = Location(location); lastCarFixAt = tNow
         handleLocation(copy, false)
     }
+    private var lastCarFix: Location? = null
+    private var lastCarFixAt = 0L
 
     override fun onLocationChanged(l: Location) {
         // Keep phone GPS registered as a fallback, but don't let it overwrite a newer car-hardware fix.
