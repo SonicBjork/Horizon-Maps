@@ -1699,11 +1699,14 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     private var lastCarFix: Location? = null
     private var lastCarFixAt = 0L
 
-    /** Speed from the car (Car App API 3, m/s, the dashboard's figure): used instead of the GPS speed while the car gives one. */
+    /** Speed from the car (Car App API 3, m/s, the dashboard's figure): used when a position comes with no speed of its own. */
     @Volatile private var carSpeedMs: Double? = null
     /** The last position came with a speed (some head-unit GPS chips send none, so a 0 there doesn't mean standing still). */
     @Volatile private var speedKnown = true
-    fun onCarSpeed(mps: Double?) { carSpeedMs = mps }
+    @Volatile private var carSpeedAt = 0L
+    fun onCarSpeed(mps: Double?) { carSpeedMs = mps; carSpeedAt = if (mps != null) android.os.SystemClock.elapsedRealtime() else 0L }
+    /** The car's speed sensor figure, only if it came in the last 3 s (some cars send it rarely or once, and an old 0 held the arrow back). */
+    private fun carSpeedFresh(): Double? = carSpeedMs?.takeIf { android.os.SystemClock.elapsedRealtime() - carSpeedAt < 3000L }
 
     private var noSpeedPos: LL? = null
     private var noSpeedAt = 0L
@@ -1786,12 +1789,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         else lastRaw?.let { if (Geo.dist(it, cur) > 6) h = Geo.bearing(it, cur) }
         val prev = lastRaw
         if (prev == null || Geo.dist(prev, cur) > 6) lastRaw = cur
-        // (the car's own speed when Android Auto gives one, else the GPS speed: #409)
+        // (the GPS speed, else the car's own speed when Android Auto has given one in the last 3 s: #409)
         // (no speed at all, as some head units' GPS sends: worked out from how far you've gone since the last position. A 0 there
         // held the arrow back along the route, which moves on at your speed, so on Android Auto it fell behind you, #530, #531. Only from GPS positions:
         // the phone network's rough ones jump about and would read as speed)
-        val speed = carSpeedMs ?: if (l.hasSpeed()) l.speed.toDouble() else if (l.provider == LocationManager.GPS_PROVIDER) speedFromFixes(cur) else 0.0
-        speedKnown = carSpeedMs != null || l.hasSpeed()
+        // (the position's own speed comes first, as on the Android Auto build that kept up: on a route the arrow moves along at this
+        // speed, and with the car's speed sensor first it fell behind the car again whenever the sensor's figure was old or 0 while the
+        // position said otherwise. Car positions with no speed get one worked out in onCarLocation)
+        val carSp = carSpeedFresh()
+        val speed = if (l.hasSpeed()) l.speed.toDouble() else carSp ?: if (l.provider == LocationManager.GPS_PROVIDER) speedFromFixes(cur) else 0.0
+        speedKnown = l.hasSpeed() || carSp != null
         // on a walk or a ride, going slowly or standing: the GPS can't tell which way you face, the phone's compass can. It turns
         // the arrow and the map only; the GPS's own direction is still the one you're moving in
         // also with no route on a phone, once you've not driven for 10 minutes: in a car the compass is thrown off by the metal round
