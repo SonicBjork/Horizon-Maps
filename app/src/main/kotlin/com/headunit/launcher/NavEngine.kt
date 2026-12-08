@@ -1681,8 +1681,23 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
             (if (location.hasSpeed()) "with speed" else "no speed") + ", car speed sensor " + (if (carSpeedMs != null) "yes" else "no")
         if (carFeedSlow() && now - phoneGpsAt < 3000L) return
         val copy = Location(location).apply { provider = LocationManager.GPS_PROVIDER }
+        // The car's GPS often sends no speed. On a route the arrow is moved along the route at the fix's speed and only eased
+        // towards each new fix at a capped rate, so with no speed it crawled along well behind the car until it was 60 m back and
+        // jumped (with no route it follows the fixes directly, so it looked right there). Missing speed is worked out from the
+        // previous car fix instead, unsmoothed and set on the position itself, so the arrow keeps up straight away (handleLocation's
+        // speedFromFixes, #530, eases its figure and so still let the arrow lag when speeding up; it now only covers a car fix
+        // this can't work out, such as the first one after a gap)
+        val tNow = android.os.SystemClock.elapsedRealtime()
+        val prev = lastCarFix
+        if (!copy.hasSpeed() && prev != null) {
+            val d = Geo.dist(LL(prev.latitude, prev.longitude), LL(copy.latitude, copy.longitude))
+            NavigationPolicy.derivedSpeedMps(d, (tNow - lastCarFixAt) / 1000.0)?.let { copy.speed = it.toFloat() }
+        }
+        lastCarFix = Location(location); lastCarFixAt = tNow
         handleLocation(copy, false)
     }
+    private var lastCarFix: Location? = null
+    private var lastCarFixAt = 0L
 
     /** Speed from the car (Car App API 3, m/s, the dashboard's figure): used instead of the GPS speed while the car gives one. */
     @Volatile private var carSpeedMs: Double? = null
