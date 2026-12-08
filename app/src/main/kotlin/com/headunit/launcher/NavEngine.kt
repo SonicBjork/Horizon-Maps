@@ -1668,25 +1668,12 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     @Volatile private var lastCarPos: LL? = null
     fun onCarLocation(location: Location) {
         if (!isCar) return
-        // Settings › Android Auto › Use the car's GPS: off, only the phone's GPS is used (some cars give a slow feed or a wrong
-        // direction, the 3D car turning sideways, AlixzanderDB)
-        if (!prefs.b(PreferenceKeys.CAR_GPS, true)) return
-        val now = System.currentTimeMillis()
-        // (a long gap, such as a tunnel, counts as 10 s, so the average comes back down soon after)
-        if (carLocationAt > 0L) { val g = (now - carLocationAt).coerceIn(0L, 10_000L); carGapMs = if (carGapMs == 0L) g else (carGapMs * 3 + g) / 4 }
-        carLocationAt = now
-        lastCarPos = LL(location.latitude, location.longitude)
-        // (for the problem report, read on the phone: how often the car sends its position and whether a speed comes with it)
-        CarDiag.gps = "car GPS on, a position every ${"%.1f".format(java.util.Locale.US, carGapMs / 1000.0)} s, " +
-            (if (location.hasSpeed()) "with speed" else "no speed") + ", car speed sensor " + (if (carSpeedMs != null) "yes" else "no")
-        if (carFeedSlow() && now - phoneGpsAt < 3000L) return
+        carLocationAt = System.currentTimeMillis()
         val copy = Location(location).apply { provider = LocationManager.GPS_PROVIDER }
         // The car's GPS often sends no speed. On a route the arrow is moved along the route at the fix's speed and only eased
         // towards each new fix at a capped rate, so with no speed it crawled along well behind the car until it was 60 m back and
         // jumped (with no route it follows the fixes directly, so it looked right there). Missing speed is worked out from the
-        // previous car fix instead, unsmoothed and set on the position itself, so the arrow keeps up straight away (handleLocation's
-        // speedFromFixes, #530, eases its figure and so still let the arrow lag when speeding up; it now only covers a car fix
-        // this can't work out, such as the first one after a gap)
+        // previous car fix instead
         val tNow = android.os.SystemClock.elapsedRealtime()
         val prev = lastCarFix
         if (!copy.hasSpeed() && prev != null) {
@@ -1727,16 +1714,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     }
 
     override fun onLocationChanged(l: Location) {
-        // Keep phone GPS registered as a fallback, but don't let it overwrite a newer car-hardware fix (unless the car's are slow:
-        // then the phone's GPS positions are used, never its rough network ones)
-        val now = System.currentTimeMillis()
-        // the phone's GPS stands in for a slow car feed only when it's a good fix that agrees with where the car says it is (a phone on
-        // a hot dashboard, or one with a rough fix, used to pull the arrow off the road, Dotancom #489)
-        val phoneGps = l.provider == LocationManager.GPS_PROVIDER && l.hasAccuracy() && l.accuracy <= 25f &&
-            (lastCarPos?.let { Geo.dist(it, LL(l.latitude, l.longitude)) < 60.0 } ?: true)
-        val usePhone = phoneGps && carFeedSlow()
-        if (usePhone) phoneGpsAt = now
-        if (isCar && now - carLocationAt < 5000L && !usePhone) return
+        // Keep phone GPS registered as a fallback, but don't let it overwrite a newer car-hardware fix.
+        if (isCar && System.currentTimeMillis() - carLocationAt < 5000L) return
         handleLocation(l, false)
     }
     // Android 10 and older have no built-in versions of these: without them the app crashed as soon as GPS was switched off or on
@@ -1781,24 +1760,15 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         if (l.provider == LocationManager.GPS_PROVIDER && !stale) lastGpsTime = now
         else if (l.provider != LocationManager.GPS_PROVIDER && now - lastGpsTime < 10000) return
         // with the GPS gone (a tunnel) a rough mobile-network position would throw the route off: keep estimating along the route instead
-        else if (route != null && !previewing && glideOnRoute &&
-            NavigationPolicy.shouldRejectNetworkPositionOnRoute(if (l.hasAccuracy()) l.accuracy.toDouble() else null, now - lastGpsTime)) return
+        else if (route != null && !previewing && glideOnRoute && now - lastGpsTime < 120_000 && (!l.hasAccuracy() || l.accuracy > 30f)) return
         val cur = LL(l.latitude, l.longitude)
-        var h = demoGpsFix.latest?.heading ?: fix?.heading ?: 0.0
+        var h = fix?.heading ?: 0.0
         if (l.hasBearing() && l.hasSpeed() && l.speed > 1.0f) h = l.bearing.toDouble()
         else lastRaw?.let { if (Geo.dist(it, cur) > 6) h = Geo.bearing(it, cur) }
         val prev = lastRaw
         if (prev == null || Geo.dist(prev, cur) > 6) lastRaw = cur
-        // (the GPS speed, else the car's own speed when Android Auto has given one in the last 3 s: #409)
-        // (no speed at all, as some head units' GPS sends: worked out from how far you've gone since the last position. A 0 there
-        // held the arrow back along the route, which moves on at your speed, so on Android Auto it fell behind you, #530, #531. Only from GPS positions:
-        // the phone network's rough ones jump about and would read as speed)
-        // (the position's own speed comes first, as on the Android Auto build that kept up: on a route the arrow moves along at this
-        // speed, and with the car's speed sensor first it fell behind the car again whenever the sensor's figure was old or 0 while the
-        // position said otherwise. Car positions with no speed get one worked out in onCarLocation)
-        val carSp = carSpeedFresh()
-        val speed = if (l.hasSpeed()) l.speed.toDouble() else carSp ?: if (l.provider == LocationManager.GPS_PROVIDER) speedFromFixes(cur) else 0.0
-        speedKnown = l.hasSpeed() || carSp != null
+        val speed = if (l.hasSpeed()) l.speed.toDouble() else 0.0
+        speedKnown = l.hasSpeed()
         // on a walk or a ride, going slowly or standing: the GPS can't tell which way you face, the phone's compass can. It turns
         // the arrow and the map only; the GPS's own direction is still the one you're moving in
         // also with no route on a phone, once you've not driven for 10 minutes: in a car the compass is thrown off by the metal round
@@ -5505,16 +5475,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         val fps = if (appVisible) glideFps else 5
         // update on a steady beat of whole screen frames (every frame at 60, every 2nd at 30, ...), so the map draws at perfectly even
         // intervals; skipping by elapsed time drifted against the screen's own timing and gave an uneven, slightly jumpy motion
-        if (appVisible && frameNs - vsyncLastNs in 1..100_000_000L) vsyncNs = vsyncNs * 0.9 + (frameNs - vsyncLastNs) * 0.1
+        if (frameNs - vsyncLastNs in 1..100_000_000L) vsyncNs = vsyncNs * 0.9 + (frameNs - vsyncLastNs) * 0.1
         vsyncLastNs = frameNs
         val every = Math.round(1e9 / fps / vsyncNs).toInt().coerceIn(1, 4)
-        if (++frameCount % (if (appVisible) every else 1) != 0L) return
+        if (++frameCount % every != 0L) return
         PerfStats.ticks++
         // the flowing light only while you're driving the route (in the overview it kept the map redrawing while tiles loaded)
-        // (standing still, the flowing light and the blinking pause too: they kept the map drawing at every red light, stingone #463)
-        val standing = gSpeed < 0.3 && mSpeed < 0.5
-        map.setStill(standing)
-        if (following && !previewing && appVisible && !standing) map.flowFrame()
+        if (following && !previewing && appVisible) map.flowFrame()
         autoPace(frameNs)
         val now = android.os.SystemClock.elapsedRealtime()
         val dt = if (gLastNs == 0L) 0.016 else ((frameNs - gLastNs) / 1e9).coerceIn(0.002, 0.1)
@@ -5524,39 +5491,20 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         // instead of stopping and then jumping when the signal comes back
         val drOk = glideOnRoute && glideRoute != null && mSpeed > 3.0 && !previewing && simMode == 0
         val rawAge = (now - mAt) / 1000.0
-        // How long it carries on without a fix. In a tunnel the route knows about (the last fix was in it, or just before it): for the
-        // time the rest of the tunnel takes at your speed (kept to the tunnel's speed limit) and a minute over, and the arrow stops at the
-        // tunnel's far end rather than running past it. Two minutes ended long tunnels with the arrow stopped and turning on the spot while
-        // the car drove on, with a roundabout right after one (desko1973, #480). Not known to be a tunnel: two minutes, or five on a fast road.
-        val tunHere = glideRoute?.tunnels?.firstOrNull { mProg >= it.first - 80.0 && mProg <= it.second }
-        val tunLimit = speedLimit
-        val spdEst = if (tunHere != null && rawAge > 3.0 && tunLimit != null && tunLimit > 3.0) minOf(mSpeed, tunLimit * 1.1) else mSpeed
-        val drMax = when {
-            tunHere != null -> (((tunHere.second - mProg) / maxOf(spdEst, 3.0)) + 60.0).coerceIn(120.0, 1200.0)
-            mSpeed > 12.0 -> 300.0
-            else -> 120.0
-        }
-        val tunCap = if (tunHere != null && rawAge > 3.0) tunHere.second + 40.0 else Double.MAX_VALUE
-        // On Android Auto the arrow is drawn a little ahead of the last GPS fix: a fix is already about a second old when it arrives,
-        // and the picture takes a moment more to reach the car's screen, so it showed you slightly behind where you were as you went
-        // past a junction (yurividal, #450). Not while nearly stopped.
-        val lead = if (isCar && mSpeed > 4.0) 0.6 else 0.0
-        val age = (rawAge + lead).coerceIn(0.0, if (drOk) drMax else 2.5)
-        val dr = drOk && rawAge > 3.0 && rawAge < drMax
+        val age = rawAge.coerceIn(0.0, if (drOk) 120.0 else 2.5)
+        val dr = drOk && rawAge > 3.0 && rawAge < 120.0
         if (dr != deadReckoning) deadReckoning = dr
-        val drLong = dr && tunHere == null && rawAge > 120.0
-        if (drLong != deadReckoningLong) deadReckoningLong = drLong
         if (dr) camTargetAt = now
         // slowing down is followed faster than speeding up: the slow ease kept the arrow rolling on after you'd braked, so stopping at
         // a junction left it out in the middle of the road you were turning into (GitHub #167)
-        gSpeed += (spdEst - gSpeed) * (1.0 - Math.exp(-dt / (if (spdEst < gSpeed) 0.45 else 1.2)))
+        gSpeed += (mSpeed - gSpeed) * (1.0 - Math.exp(-dt / (if (mSpeed < gSpeed) 0.45 else 1.2)))
         if (mSpeed < 0.2 && gSpeed < 0.15) gSpeed = 0.0
         val r = glideRoute
         var lookB = gHead
         if (glideOnRoute && r != null) {
             // distance along the route: run on at the current speed, nudge towards where the latest fix says we are, and never go backwards
-            val target = minOf(mProg + gSpeed * age, tunCap)
-            var np = minOf(gProg + gSpeed * dt, maxOf(tunCap, gProg))
+            val target = mProg + gSpeed * age
+            var np = gProg + gSpeed * dt
             val err = target - np
             np = if (abs(err) > 60.0) target else np + (err * (1.0 - Math.exp(-dt / 2.5))).coerceIn(-(0.3 * gSpeed + 0.4) * dt, (0.3 * gSpeed + 0.4) * dt)
             // stopped or crawling with the arrow ahead of where the GPS puts you (it ran on past the stop line): it eases back to
@@ -5566,11 +5514,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
             else if (np < gProg && abs(err) <= 60.0) np = gProg
             gProg = min(np, r.len)
             val cur = pointAt(r, gProg).first
-            // the way the road runs here, from a little behind to a little ahead, eased: from just 12 m ahead, every small kink in the
-            // route's line turned the arrow or car a few degrees and back, so it wobbled on straight roads (karthikeyansr-lgtm #424)
-            val behind = pointAt(r, max(0.0, gProg - 6.0)).first
-            val ahead = pointAt(r, gProg + 18.0).first
-            if (Geo.dist(behind, ahead) > 2.0) gHead = easeAngle(gHead, Geo.bearing(behind, ahead), dt, 0.3)
+            val ahead = pointAt(r, gProg + 12.0).first
+            if (Geo.dist(cur, ahead) > 2.0) gHead = easeAngle(gHead, Geo.bearing(cur, ahead), dt, 0.18)
             gPos = cur
             // the camera looks further ahead (and further still through a roundabout) so it follows the road, not every wiggle of the wheel
             val round = turn?.let { it.maneuver.uppercase().contains("ROUNDABOUT") && it.dist < 90.0 } == true
@@ -5589,29 +5534,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
             if (hypot(eN, eE) > 80.0) { nLat = predLat; nLon = predLon }
             else { val k = 1.0 - Math.exp(-dt / 0.9); nLat += (predLat - nLat) * k; nLon += (predLon - nLon) * k }
             gPos = LL(nLat, nLon)
-            // (on a walk or ride, slow or standing: the way you face by the compass; the arrow didn't turn below about 5 km/h)
-            val fh = faceHead
-            if (fh != null) gHead = easeAngle(gHead, fh, dt, 0.15)
-            else if (mSpeed > 1.5) gHead = easeAngle(gHead, mHead, dt, 0.35)
+            if (mSpeed > 1.5) gHead = easeAngle(gHead, mHead, dt, 0.35)
             lookB = gHead
         }
         val gp = gPos ?: return
-        // (with the app behind another one nobody sees the map: it isn't asked to draw, which kept the GPU busy for nothing in the
-        // background, stingone #463. The first frame back in front catches up)
-        if (appVisible) map.setMe(gp, gHead, 0)
+        map.setMe(gp, gHead, 0)
         if (glideOnRoute && r != null && !previewing) {
-            if (appVisible && now - gDoneAt >= (if (following) 350L else 1500L)) { gDoneAt = now; updateDone(r, gProg) }
+            if (now - gDoneAt >= (if (following) 350L else 1500L)) { gDoneAt = now; updateDone(r, gProg) }
         } else if (doneShown) { map.setDone(emptyList()); doneShown = false }
 
         // guidance (distance to the next turn, lane info, spoken prompts) follows the glided position, a few times a second
-        // (only while the glide is on the route being followed: its distance means nothing on another one)
-        if (glideOnRoute && glideRoute === route && !previewing && now - gGuideAt >= 250L) {
-            gGuideAt = now
-            val rr = glideRoute
-            val tun = rr != null && rr.tunnels.any { gProg >= it.first && gProg <= it.second }
-            if (tun != inTunnel) inTunnel = tun
-            val full = now - gFullAt >= 1000L; if (full) gFullAt = now; updateGuidance(gProg, !full)
-        } else if (inTunnel && !(glideOnRoute && !previewing)) inTunnel = false
+        if (glideOnRoute && !previewing && now - gGuideAt >= 250L) { gGuideAt = now; val full = now - gFullAt >= 1000L; if (full) gFullAt = now; updateGuidance(gProg, !full) }
 
         // camera
         val fresh = now - camTargetAt < 4000
@@ -5634,24 +5567,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         camT = ease(camT, tTilt, 0.8)
         camPad = ease(camPad, tPad, 0.8)
         camLeft = ease(camLeft, tLeft, 0.9)
-        // circling the car while stopped (#376): the view turns steadily round it; once you move off, the usual easing below brings
-        // it back round to the way you're going
-        if (tBMode == 3) camB = ((camB + orbitRate * dt) % 360.0 + 360.0) % 360.0 else {
         val tb = when (tBMode) { 0 -> 0.0; 1 -> lookB; else -> camB }
         var d = angDiff(tb, camB)
         // a small dead-band and a gentle turn rate: slight wheel movements and small roundabouts no longer swing the map around
         // a soft dead-band (instead of a hard 5 degree one that held, then suddenly caught up): tiny wobbles are ignored, and the turn
         // fades in smoothly as the difference grows
         if (tBMode == 1) { val f = (abs(d) / 9.0).coerceIn(0.0, 1.0); d *= f * f * (3 - 2 * f) }
-        // (turning on the spot on a walk, by the compass, the map keeps up with you: at the driving rate a half turn took 6 seconds)
-        val byCompass = tBMode == 1 && faceHead != null
-        val step = d * (1.0 - Math.exp(-dt / (if (byCompass) 0.3 else 1.05)))
+        val step = d * (1.0 - Math.exp(-dt / 1.05))
         // (the demo drive at 2x or more takes corners twice as fast, so the view may turn twice as fast too: at the normal rate it
         // fell behind on every bend and showed fields off to the side of the route, GitHub #271)
-        val maxStep = (if (camCatchUp || byCompass) 140.0 else 32.0 * max(1, simMode)) * dt
+        val maxStep = (if (camCatchUp) 140.0 else 32.0 * max(1, simMode)) * dt
         camB = ((camB + step.coerceIn(-maxStep, maxStep)) % 360.0 + 360.0) % 360.0
-        }
-        if (!appVisible) { lastCamSet = null; return }
         // nothing has moved (parked, or waiting at lights): don't ask the map to draw the same picture again,
         // which lets it sit idle instead of redrawing every frame (a big saving in heat and battery)
         val lc = lastCamSet
