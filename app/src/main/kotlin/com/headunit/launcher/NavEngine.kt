@@ -1782,7 +1782,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         // with the GPS gone (a tunnel) a rough mobile-network position would throw the route off: keep estimating along the route instead
         else if (route != null && !previewing && glideOnRoute && now - lastGpsTime < 120_000 && (!l.hasAccuracy() || l.accuracy > 30f)) return
         val cur = LL(l.latitude, l.longitude)
-        var h = fix?.heading ?: 0.0
+        var h = demoGpsFix.latest?.heading ?: fix?.heading ?: 0.0
         if (l.hasBearing() && l.hasSpeed() && l.speed > 1.0f) h = l.bearing.toDouble()
         else lastRaw?.let { if (Geo.dist(it, cur) > 6) h = Geo.bearing(it, cur) }
         val prev = lastRaw
@@ -5573,7 +5573,10 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
             if (hypot(eN, eE) > 80.0) { nLat = predLat; nLon = predLon }
             else { val k = 1.0 - Math.exp(-dt / 0.9); nLat += (predLat - nLat) * k; nLon += (predLon - nLon) * k }
             gPos = LL(nLat, nLon)
-            if (mSpeed > 1.5) gHead = easeAngle(gHead, mHead, dt, 0.35)
+            // (on a walk or ride, slow or standing: the way you face by the compass; the arrow didn't turn below about 5 km/h)
+            val fh = faceHead
+            if (fh != null) gHead = easeAngle(gHead, fh, dt, 0.15)
+            else if (mSpeed > 1.5) gHead = easeAngle(gHead, mHead, dt, 0.35)
             lookB = gHead
         }
         val gp = gPos ?: return
@@ -5615,17 +5618,23 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         camT = ease(camT, tTilt, 0.8)
         camPad = ease(camPad, tPad, 0.8)
         camLeft = ease(camLeft, tLeft, 0.9)
+        // circling the car while stopped (#376): the view turns steadily round it; once you move off, the usual easing below brings
+        // it back round to the way you're going
+        if (tBMode == 3) camB = ((camB + orbitRate * dt) % 360.0 + 360.0) % 360.0 else {
         val tb = when (tBMode) { 0 -> 0.0; 1 -> lookB; else -> camB }
         var d = angDiff(tb, camB)
         // a small dead-band and a gentle turn rate: slight wheel movements and small roundabouts no longer swing the map around
         // a soft dead-band (instead of a hard 5 degree one that held, then suddenly caught up): tiny wobbles are ignored, and the turn
         // fades in smoothly as the difference grows
         if (tBMode == 1) { val f = (abs(d) / 9.0).coerceIn(0.0, 1.0); d *= f * f * (3 - 2 * f) }
-        val step = d * (1.0 - Math.exp(-dt / 1.05))
+        // (turning on the spot on a walk, by the compass, the map keeps up with you: at the driving rate a half turn took 6 seconds)
+        val byCompass = tBMode == 1 && faceHead != null
+        val step = d * (1.0 - Math.exp(-dt / (if (byCompass) 0.3 else 1.05)))
         // (the demo drive at 2x or more takes corners twice as fast, so the view may turn twice as fast too: at the normal rate it
         // fell behind on every bend and showed fields off to the side of the route, GitHub #271)
-        val maxStep = (if (camCatchUp) 140.0 else 32.0 * max(1, simMode)) * dt
+        val maxStep = (if (camCatchUp || byCompass) 140.0 else 32.0 * max(1, simMode)) * dt
         camB = ((camB + step.coerceIn(-maxStep, maxStep)) % 360.0 + 360.0) % 360.0
+        }
         if (!appVisible) { lastCamSet = null; return }
         // nothing has moved (parked, or waiting at lights): don't ask the map to draw the same picture again,
         // which lets it sit idle instead of redrawing every frame (a big saving in heat and battery)
