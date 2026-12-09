@@ -1668,7 +1668,19 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     @Volatile private var lastCarPos: LL? = null
     fun onCarLocation(location: Location) {
         if (!isCar) return
-        carLocationAt = System.currentTimeMillis()
+        // Settings › Android Auto › Use the car's GPS: off, only the phone's GPS is used (some cars give a slow feed or a wrong
+        // direction, the 3D car turning sideways, AlixzanderDB)
+        if (!prefs.b(PreferenceKeys.CAR_GPS, true)) return
+        val now = System.currentTimeMillis()
+        // (a long gap, such as a tunnel, counts as 10 s, so the average comes back down soon after)
+        if (carLocationAt > 0L) { val g = (now - carLocationAt).coerceIn(0L, 10_000L); carGapMs = if (carGapMs == 0L) g else (carGapMs * 3 + g) / 4 }
+        carLocationAt = now
+        lastCarPos = LL(location.latitude, location.longitude)
+        // (for the problem report, read on the phone: how often the car sends its position and whether a speed comes with it)
+        CarDiag.gps = "car GPS on, a position every ${"%.1f".format(java.util.Locale.US, carGapMs / 1000.0)} s, " +
+            (if (location.hasSpeed()) "with speed" else "no speed") + ", car speed sensor " + (if (carSpeedMs != null) "yes" else "no")
+        // (a slow car feed with the phone's GPS standing in: the car's positions wait, #483)
+        if (carFeedSlow() && now - phoneGpsAt < 3000L) return
         val copy = Location(location).apply { provider = LocationManager.GPS_PROVIDER }
         // The car's GPS often sends no speed. On a route the arrow is moved along the route at the fix's speed and only eased
         // towards each new fix at a capped rate, so with no speed it crawled along well behind the car until it was 60 m back and
@@ -1714,8 +1726,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     }
 
     override fun onLocationChanged(l: Location) {
-        // Keep phone GPS registered as a fallback, but don't let it overwrite a newer car-hardware fix.
-        if (isCar && System.currentTimeMillis() - carLocationAt < 5000L) return
+        // Keep phone GPS registered as a fallback, but don't let it overwrite a newer car-hardware fix (unless the car's are slow:
+        // then the phone's GPS positions are used, never its rough network ones)
+        val now = System.currentTimeMillis()
+        // the phone's GPS stands in for a slow car feed only when it's a good fix that agrees with where the car says it is (a phone on
+        // a hot dashboard, or one with a rough fix, used to pull the arrow off the road, Dotancom #489)
+        val phoneGps = l.provider == LocationManager.GPS_PROVIDER && l.hasAccuracy() && l.accuracy <= 25f &&
+            (lastCarPos?.let { Geo.dist(it, LL(l.latitude, l.longitude)) < 60.0 } ?: true)
+        val usePhone = phoneGps && carFeedSlow()
+        if (usePhone) phoneGpsAt = now
+        if (isCar && now - carLocationAt < 5000L && !usePhone) return
         handleLocation(l, false)
     }
     // Android 10 and older have no built-in versions of these: without them the app crashed as soon as GPS was switched off or on
