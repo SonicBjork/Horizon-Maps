@@ -5475,13 +5475,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         val fps = if (appVisible) glideFps else 5
         // update on a steady beat of whole screen frames (every frame at 60, every 2nd at 30, ...), so the map draws at perfectly even
         // intervals; skipping by elapsed time drifted against the screen's own timing and gave an uneven, slightly jumpy motion
-        if (frameNs - vsyncLastNs in 1..100_000_000L) vsyncNs = vsyncNs * 0.9 + (frameNs - vsyncLastNs) * 0.1
+        if (appVisible && frameNs - vsyncLastNs in 1..100_000_000L) vsyncNs = vsyncNs * 0.9 + (frameNs - vsyncLastNs) * 0.1
         vsyncLastNs = frameNs
         val every = Math.round(1e9 / fps / vsyncNs).toInt().coerceIn(1, 4)
-        if (++frameCount % every != 0L) return
+        if (++frameCount % (if (appVisible) every else 1) != 0L) return
         PerfStats.ticks++
         // the flowing light only while you're driving the route (in the overview it kept the map redrawing while tiles loaded)
-        if (following && !previewing && appVisible) map.flowFrame()
+        // (standing still, the flowing light and the blinking pause too: they kept the map drawing at every red light, stingone #463)
+        val standing = gSpeed < 0.3 && mSpeed < 0.5
+        map.setStill(standing)
+        if (following && !previewing && appVisible && !standing) map.flowFrame()
         autoPace(frameNs)
         val now = android.os.SystemClock.elapsedRealtime()
         val dt = if (gLastNs == 0L) 0.016 else ((frameNs - gLastNs) / 1e9).coerceIn(0.002, 0.1)
@@ -5554,9 +5557,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
             lookB = gHead
         }
         val gp = gPos ?: return
-        map.setMe(gp, gHead, 0)
+        // (with the app behind another one nobody sees the map: it isn't asked to draw, which kept the GPU busy for nothing in the
+        // background, stingone #463. The first frame back in front catches up)
+        if (appVisible) map.setMe(gp, gHead, 0)
         if (glideOnRoute && r != null && !previewing) {
-            if (now - gDoneAt >= (if (following) 350L else 1500L)) { gDoneAt = now; updateDone(r, gProg) }
+            if (appVisible && now - gDoneAt >= (if (following) 350L else 1500L)) { gDoneAt = now; updateDone(r, gProg) }
         } else if (doneShown) { map.setDone(emptyList()); doneShown = false }
 
         // guidance (distance to the next turn, lane info, spoken prompts) follows the glided position, a few times a second
@@ -5601,6 +5606,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         // fell behind on every bend and showed fields off to the side of the route, GitHub #271)
         val maxStep = (if (camCatchUp) 140.0 else 32.0 * max(1, simMode)) * dt
         camB = ((camB + step.coerceIn(-maxStep, maxStep)) % 360.0 + 360.0) % 360.0
+        if (!appVisible) { lastCamSet = null; return }
         // nothing has moved (parked, or waiting at lights): don't ask the map to draw the same picture again,
         // which lets it sit idle instead of redrawing every frame (a big saving in heat and battery)
         val lc = lastCamSet
