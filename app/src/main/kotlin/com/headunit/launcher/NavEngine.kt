@@ -1698,32 +1698,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     private var lastCarFix: Location? = null
     private var lastCarFixAt = 0L
 
-    /** Speed from the car (Car App API 3, m/s, the dashboard's figure): used when a position comes with no speed of its own. */
+    /** Speed from the car (Car App API 3, m/s, the dashboard's figure): shown in the problem report only. The arrow moves at the
+     *  position's own speed (or one worked out in onCarLocation): with this figure first it fell behind the car whenever the
+     *  sensor's last value was old or 0. */
     @Volatile private var carSpeedMs: Double? = null
     /** The last position came with a speed (some head-unit GPS chips send none, so a 0 there doesn't mean standing still). */
     @Volatile private var speedKnown = true
-    @Volatile private var carSpeedAt = 0L
-    fun onCarSpeed(mps: Double?) { carSpeedMs = mps; carSpeedAt = if (mps != null) android.os.SystemClock.elapsedRealtime() else 0L }
-    /** The car's speed sensor figure, only if it came in the last 3 s (some cars send it rarely or once, and an old 0 held the arrow back). */
-    private fun carSpeedFresh(): Double? = carSpeedMs?.takeIf { android.os.SystemClock.elapsedRealtime() - carSpeedAt < 3000L }
-
-    private var noSpeedPos: LL? = null
-    private var noSpeedAt = 0L
-    private var noSpeedV = 0.0
-
-    /** Speed (m/s) from the distance between this position and the last one without a speed, eased a little; 0 standing still. */
-    private fun speedFromFixes(p: LL): Double {
-        val now = android.os.SystemClock.elapsedRealtime()
-        val last = noSpeedPos
-        val dt = (now - noSpeedAt) / 1000.0
-        noSpeedPos = p; noSpeedAt = now
-        if (last == null || dt < 0.3 || dt > 5.0) { noSpeedV = 0.0; return 0.0 }
-        val d = Geo.dist(last, p)
-        // (a couple of metres is the GPS wandering while stopped, not moving; more than 70 m/s is a jump, not driving)
-        val v = if (d < 2.0) 0.0 else (d / dt).coerceAtMost(70.0)
-        noSpeedV = if (v == 0.0) 0.0 else if (noSpeedV == 0.0) v else noSpeedV * 0.6 + v * 0.4
-        return noSpeedV
-    }
+    fun onCarSpeed(mps: Double?) { carSpeedMs = mps }
 
     override fun onLocationChanged(l: Location) {
         // Keep phone GPS registered as a fallback, but don't let it overwrite a newer car-hardware fix (unless the car's are slow:
@@ -1780,7 +1761,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         if (l.provider == LocationManager.GPS_PROVIDER && !stale) lastGpsTime = now
         else if (l.provider != LocationManager.GPS_PROVIDER && now - lastGpsTime < 10000) return
         // with the GPS gone (a tunnel) a rough mobile-network position would throw the route off: keep estimating along the route instead
-        else if (route != null && !previewing && glideOnRoute && now - lastGpsTime < 120_000 && (!l.hasAccuracy() || l.accuracy > 30f)) return
+        else if (route != null && !previewing && glideOnRoute &&
+            NavigationPolicy.shouldRejectNetworkPositionOnRoute(if (l.hasAccuracy()) l.accuracy.toDouble() else null, now - lastGpsTime)) return
         val cur = LL(l.latitude, l.longitude)
         var h = demoGpsFix.latest?.heading ?: fix?.heading ?: 0.0
         if (l.hasBearing() && l.hasSpeed() && l.speed > 1.0f) h = l.bearing.toDouble()
