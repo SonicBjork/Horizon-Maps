@@ -5491,20 +5491,36 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         // instead of stopping and then jumping when the signal comes back
         val drOk = glideOnRoute && glideRoute != null && mSpeed > 3.0 && !previewing && simMode == 0
         val rawAge = (now - mAt) / 1000.0
-        val age = rawAge.coerceIn(0.0, if (drOk) 120.0 else 2.5)
-        val dr = drOk && rawAge > 3.0 && rawAge < 120.0
+        // How long it carries on without a fix. In a tunnel the route knows about (the last fix was in it, or just before it): for the
+        // time the rest of the tunnel takes at your speed (kept to the tunnel's speed limit) and a minute over, and the arrow stops at the
+        // tunnel's far end rather than running past it. Two minutes ended long tunnels with the arrow stopped and turning on the spot while
+        // the car drove on, with a roundabout right after one (desko1973, #480). Not known to be a tunnel: two minutes, or five on a fast road.
+        // (only once the fixes have stopped for 3 s: with fixes coming in, the arrow moves exactly as before)
+        val tunHere = glideRoute?.tunnels?.firstOrNull { mProg >= it.first - 80.0 && mProg <= it.second }
+        val tunLimit = speedLimit
+        val spdEst = if (tunHere != null && rawAge > 3.0 && tunLimit != null && tunLimit > 3.0) minOf(mSpeed, tunLimit * 1.1) else mSpeed
+        val drMax = when {
+            tunHere != null -> (((tunHere.second - mProg) / maxOf(spdEst, 3.0)) + 60.0).coerceIn(120.0, 1200.0)
+            mSpeed > 12.0 -> 300.0
+            else -> 120.0
+        }
+        val tunCap = if (tunHere != null && rawAge > 3.0) tunHere.second + 40.0 else Double.MAX_VALUE
+        val age = rawAge.coerceIn(0.0, if (drOk) drMax else 2.5)
+        val dr = drOk && rawAge > 3.0 && rawAge < drMax
         if (dr != deadReckoning) deadReckoning = dr
+        val drLong = dr && tunHere == null && rawAge > 120.0
+        if (drLong != deadReckoningLong) deadReckoningLong = drLong
         if (dr) camTargetAt = now
         // slowing down is followed faster than speeding up: the slow ease kept the arrow rolling on after you'd braked, so stopping at
         // a junction left it out in the middle of the road you were turning into (GitHub #167)
-        gSpeed += (mSpeed - gSpeed) * (1.0 - Math.exp(-dt / (if (mSpeed < gSpeed) 0.45 else 1.2)))
+        gSpeed += (spdEst - gSpeed) * (1.0 - Math.exp(-dt / (if (spdEst < gSpeed) 0.45 else 1.2)))
         if (mSpeed < 0.2 && gSpeed < 0.15) gSpeed = 0.0
         val r = glideRoute
         var lookB = gHead
         if (glideOnRoute && r != null) {
             // distance along the route: run on at the current speed, nudge towards where the latest fix says we are, and never go backwards
-            val target = mProg + gSpeed * age
-            var np = gProg + gSpeed * dt
+            val target = minOf(mProg + gSpeed * age, tunCap)
+            var np = minOf(gProg + gSpeed * dt, maxOf(tunCap, gProg))
             val err = target - np
             np = if (abs(err) > 60.0) target else np + (err * (1.0 - Math.exp(-dt / 2.5))).coerceIn(-(0.3 * gSpeed + 0.4) * dt, (0.3 * gSpeed + 0.4) * dt)
             // stopped or crawling with the arrow ahead of where the GPS puts you (it ran on past the stop line): it eases back to
@@ -5544,7 +5560,14 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         } else if (doneShown) { map.setDone(emptyList()); doneShown = false }
 
         // guidance (distance to the next turn, lane info, spoken prompts) follows the glided position, a few times a second
-        if (glideOnRoute && !previewing && now - gGuideAt >= 250L) { gGuideAt = now; val full = now - gFullAt >= 1000L; if (full) gFullAt = now; updateGuidance(gProg, !full) }
+        // (only while the glide is on the route being followed: its distance means nothing on another one)
+        if (glideOnRoute && glideRoute === route && !previewing && now - gGuideAt >= 250L) {
+            gGuideAt = now
+            val rr = glideRoute
+            val tun = rr != null && rr.tunnels.any { gProg >= it.first && gProg <= it.second }
+            if (tun != inTunnel) inTunnel = tun
+            val full = now - gFullAt >= 1000L; if (full) gFullAt = now; updateGuidance(gProg, !full)
+        } else if (inTunnel && !(glideOnRoute && !previewing)) inTunnel = false
 
         // camera
         val fresh = now - camTargetAt < 4000
