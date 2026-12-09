@@ -38,7 +38,7 @@ Everything that has changed in Horizon Nav, newest first. Each version lists wha
 - Moonlight on the TomTom and OpenStreetMap maps: Moonlight at night and Moon strength (Settings > Light & 3D) now work there too. A pale blue light from the moon lights one side of each building and casts long soft shadows, with the night colours kept as they are
 
 ### Fixed
-- Android Auto arrow keeping up: on a route, the arrow no longer falls behind the car and then jumps forward when your car's GPS sends no speed. The speed is now worked out straight away from the car's last two positions, and an old reading from the car's speed sensor no longer holds the arrow back
+- Android Auto arrow keeping up: on a route, the arrow no longer falls behind the car and then jumps forward. The arrow now moves at the speed from the car's GPS, worked out straight away from the car's last two positions when the car sends none, instead of an old or missing reading from the car's speed sensor (thanks to SonicBjork, #530)
 - Lines under the turn card: the road works, speed camera and other lines under the turn card now take the card's colour, so a blue card no longer has a green strip (thanks to TheHairforce, #616)
 - Roundabout picture: the roads drawn round the roundabout on the turn card are now the real ones, so the exit you take lines up with its number (thanks to desko1973, #613)
 - Motorway exits with TomTom routes: the turn card arrow now points to the side of the exit instead of straight on (thanks to TheHairforce, #617)
