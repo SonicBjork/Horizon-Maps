@@ -375,8 +375,21 @@ class CarNavSession : Session() {
                 if (ClusterLink.engine === holder.engine) { ClusterLink.engine = null; ClusterLink.dark = null }
                 // (switched off close to the destination: you've arrived, so the trip ends here and on the phone too)
                 try { holder.engine?.let { if (it.closeToEnd()) it.endRoute() } } catch (e: Exception) { }
+                // (Settings > Android Auto, close the app when Android Auto disconnects: the trip ends now, while the car's engine is
+                // still registered, so it ends on the phone too and isn't offered again the next time the app opens)
+                try {
+                    if (Prefs(carContext.applicationContext).b(PreferenceKeys.CAR_CLOSE_ON_UNPLUG, false))
+                        holder.engine?.let { if (it.route != null || it.previewing) it.endRoute() }
+                } catch (e: Exception) { }
                 try { holder.engine?.shutdown() } catch (e: Exception) { }
                 try { if (!com.headunit.launcher.RouteSync.anyGuiding()) NavService.stop(carContext.applicationContext) } catch (e: Exception) { }
+                // (Settings > Android Auto: close the app on the phone too, its trip with it; the car's engine has already left)
+                try {
+                    if (Prefs(carContext.applicationContext).b(PreferenceKeys.CAR_CLOSE_ON_UNPLUG, false)) {
+                        val close = com.headunit.launcher.RouteSync.closePhoneApp
+                        if (close != null) close() else NavService.stop(carContext.applicationContext)
+                    }
+                } catch (e: Exception) { }
                 CarTicks.tick = null
                 surface.release()
                 holder.engine = null; holder.map = null
