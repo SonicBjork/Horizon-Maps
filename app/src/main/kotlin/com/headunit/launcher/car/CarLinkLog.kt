@@ -3,7 +3,7 @@ package com.headunit.launcher.car
 import android.content.Context
 
 /**
- * The last few Android Auto connection events (the car screen starting and ending, and what Android Auto says about the
+ * The last 20 Android Auto connection events (the car screen starting and ending, and what Android Auto says about the
  * connection), so a car screen that doesn't end when the phone is disconnected can be traced from a problem report. Only times
  * and event names are kept, on this device.
  */
@@ -15,7 +15,7 @@ object CarLinkLog {
             val t = java.text.SimpleDateFormat("dd MMM HH:mm:ss", java.util.Locale.UK).format(java.util.Date())
             val sp = ctx.getSharedPreferences("diag", Context.MODE_PRIVATE)
             val old = sp.getString(KEY, "").orEmpty().lines().filter { it.isNotBlank() }
-            sp.edit().putString(KEY, (old + "$t · $what").takeLast(12).joinToString("\n")).apply()
+            sp.edit().putString(KEY, (old + "$t · $what").takeLast(20).joinToString("\n")).apply()
         } catch (e: Exception) { }
     }
 

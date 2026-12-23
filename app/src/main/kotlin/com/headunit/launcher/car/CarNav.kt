@@ -122,6 +122,8 @@ class CarNavSession : Session() {
     @Volatile private var pendingNavWait: Thread? = null
     @Volatile private var pendingNavWaitToken = 0L
     private val main = Handler(Looper.getMainLooper())
+    /** When the car last sent its position or speed (0: not yet): it stops when the car has gone, even where nothing else says so. */
+    @Volatile private var lastCarDataMs = 0L
     private var carLocationListener: OnCarDataAvailableListener<CarHardwareLocation>? = null
     private var carSpeedListener: OnCarDataAvailableListener<Speed>? = null
     private var carEnergyListener: OnCarDataAvailableListener<EnergyLevel>? = null
@@ -144,6 +146,7 @@ class CarNavSession : Session() {
         // Prefer the head unit's GPS; NavEngine keeps the phone LocationManager feed as an automatic fallback.
         if (carLocationListener == null && granted(android.Manifest.permission.ACCESS_FINE_LOCATION)) try {
             val l = OnCarDataAvailableListener<CarHardwareLocation> { data ->
+                lastCarDataMs = System.currentTimeMillis()
                 val value = data.location
                 if (carDataOn() && value.status == CarValue.STATUS_SUCCESS) value.value?.let { holder.engine?.onCarLocation(it) }
             }
@@ -153,6 +156,7 @@ class CarNavSession : Session() {
         if (carSpeedListener == null && granted(com.headunit.launcher.CarData.CAR_SPEED)) try {
             // the dashboard's figure (what the driver compares with the limit), else the raw one
             val l = OnCarDataAvailableListener<Speed> { data ->
+                lastCarDataMs = System.currentTimeMillis()
                 val v = data.displaySpeedMetersPerSecond.takeIf { it.status == CarValue.STATUS_SUCCESS && it.value != null } ?: data.rawSpeedMetersPerSecond
                 if (carDataOn()) pick(v) { holder.engine?.onCarSpeed(it?.toDouble()) } else holder.engine?.onCarSpeed(null)
             }
@@ -364,11 +368,14 @@ class CarNavSession : Session() {
         // left alive after the car disconnects (Peter, GrapheneOS: the GPS, the notification and the alert beeps carried on)
         var tornDown = false
         var connWatch: Pair<androidx.lifecycle.LiveData<Int>, androidx.lifecycle.Observer<Int>>? = null
+        var carGoneCheck: Runnable? = null
         fun tearDown() {
             if (tornDown) return
             tornDown = true
             try { connWatch?.let { (live, obs) -> live.removeObserver(obs) } } catch (e: Exception) { }
             connWatch = null
+            carGoneCheck?.let { main.removeCallbacks(it) }
+            carGoneCheck = null
             screen.stop()
             sunHandler.removeCallbacks(sunTick)
             try { voice.finish(""); com.headunit.launcher.ui.CarSearch.open = false; com.headunit.launcher.ui.CarSettingsCard.open = false; com.headunit.launcher.ui.CarStops.open = false } catch (e: Exception) { }
@@ -422,10 +429,31 @@ class CarNavSession : Session() {
             live.observeForever(obs)
             connWatch = live to obs
         } catch (e: Exception) { CarLinkLog.note(app, "connection can't be watched: ${e.javaClass.simpleName}") }
+        // Some phones never say the car has gone (Peter: GrapheneOS, wireless Android Auto: the connection always read "not
+        // connected" and the car screen was never ended). The car sends its position about once a second the whole time it's
+        // connected, also when standing still or in a tunnel, so with "Close the app when Android Auto disconnects" on, a minute
+        // with nothing from the car while Horizon is in front on the car screen counts as the car having gone. (Only while it's in
+        // front: Android Auto may hold the car's data back from an app behind another one.)
+        val carGoneAfterMs = 60_000L
+        carGoneCheck = object : Runnable {
+            override fun run() {
+                if (tornDown) return
+                val last = lastCarDataMs
+                val front = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                if (front && last > 0L && System.currentTimeMillis() - last > carGoneAfterMs && Prefs(app).b(PreferenceKeys.CAR_CLOSE_ON_UNPLUG, false)) {
+                    CarLinkLog.note(app, "nothing from the car for ${(System.currentTimeMillis() - last) / 1000} s: closing")
+                    tearDown()
+                    try { carContext.finishCarApp() } catch (e: Exception) { }
+                    return
+                }
+                main.postDelayed(this, 15_000L)
+            }
+        }.also { main.postDelayed(it, 15_000L) }
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             // (Horizon's screen in front on the car, or another app over it: with no route it keeps quiet behind another app)
-            override fun onStart(owner: LifecycleOwner) { holder.engine?.carHidden = false }
-            override fun onStop(owner: LifecycleOwner) { holder.engine?.carHidden = true }
+            // (back in front: the minute without car data starts again from now, as the car may have held it back meanwhile)
+            override fun onStart(owner: LifecycleOwner) { holder.engine?.carHidden = false; if (lastCarDataMs > 0L) lastCarDataMs = System.currentTimeMillis(); CarLinkLog.note(app, "car screen in front") }
+            override fun onStop(owner: LifecycleOwner) { holder.engine?.carHidden = true; CarLinkLog.note(app, "car screen behind another app") }
             override fun onResume(owner: LifecycleOwner) { startCarData() }
             override fun onDestroy(owner: LifecycleOwner) { CarLinkLog.note(app, "car screen ended"); tearDown() }
         })
@@ -611,6 +639,7 @@ class CarSurface(private val carContext: CarContext, private val onReady: (MapBi
     }
 
     override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
+        CarLinkLog.note(carContext.applicationContext, "car screen surface ready")
         val s = surfaceContainer.surface ?: return
         width = surfaceContainer.width.coerceAtLeast(1); height = surfaceContainer.height.coerceAtLeast(1)
         currentDpi = surfaceContainer.dpi.coerceAtLeast(80)
@@ -691,6 +720,7 @@ class CarSurface(private val carContext: CarContext, private val onReady: (MapBi
     }
 
     override fun onSurfaceDestroyed(surfaceContainer: SurfaceContainer) {
+        CarLinkLog.note(carContext.applicationContext, "car screen surface gone")
         // nothing to draw on until it comes back: the map rests instead of drawing to nowhere
         map?.carPause()
         // (the MapLibre map rests too: its lifecycle steps back, which pauses its drawing)
